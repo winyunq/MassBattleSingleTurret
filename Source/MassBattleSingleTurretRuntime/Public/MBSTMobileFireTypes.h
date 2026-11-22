@@ -127,6 +127,9 @@ struct MASSBATTLESINGLETURRETRUNTIME_API FMBSTMobileFireState : public FA_MassBa
         LastPitchErrorDegrees = 0.0f;
         bMovementHoldRequested = false;
     }
+
+    UPROPERTY(BlueprintReadOnly, VisibleAnywhere, Category = "MassBattle|Single Turret|Mobile Fire")
+    int32 RemainingSalvoShots = 0;
 };
 
 /** Shared, cache-friendly copy of UMBSTMobileFireProfile values. */

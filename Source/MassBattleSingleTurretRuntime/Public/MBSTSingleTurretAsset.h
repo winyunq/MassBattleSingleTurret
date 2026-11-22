@@ -102,4 +102,7 @@ public:
         float YawDegrees,
         float PitchDegrees,
         float RecoilNormalized) const;
+
+    UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "MassBattle|Single Turret")
+    TArray<FVector3f> SalvoMuzzleOffsets;
 };

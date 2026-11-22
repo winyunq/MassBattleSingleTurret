@@ -222,9 +222,16 @@ namespace MBSTMobileFirePrivate
             return Result;
         }
 
-        const FEntityHandle Candidate = State.TargetOverrideMode == EMBSTTargetOverrideMode::Entity
-            ? State.OverrideTargetEntity
-            : Tracing.TraceResult;
+        FEntityHandle Candidate = Tracing.TraceResult;
+        if (State.TargetOverrideMode == EMBSTTargetOverrideMode::Entity)
+        {
+            Candidate = State.OverrideTargetEntity;
+        }
+        else if (Tracing.ActiveChaseAttackTaskID != 0
+            && (!Tracing.bChaseAttackInterruptible || !Tracing.bTraceResultValid))
+        {
+            Candidate = Tracing.LockedTarget;
+        }
 
         if (!MassAPI.IsValid(Candidate)
             || MassAPI.HasTag<FDyingTag>(Candidate)
@@ -467,6 +474,29 @@ namespace MBSTMobileFirePrivate
             break;
 
         case EProjectileMoveMode::Ballistic:
+        {
+            FVector ImpactPoint = ToPoint;
+            FEntityHandle ImpactTarget = PendingShot.Request.Target;
+            FVector TargetVelocity = PendingShot.Request.TargetVelocity;
+            const float FlightSeconds = PendingShot.Request.Profile->BallisticFlightSeconds;
+            const FProjectileMove_Ballistic& Ballistics = ProjectileConfig->ProjectileMove_Ballistic;
+            if (FlightSeconds > 0.0f && Ballistics.SolveMode == EProjectileSolveMode::FromPitch
+                && Ballistics.Gravity < 0.0f)
+            {
+                const FVector Delta = PendingShot.Request.AimWorldLocation - FromPoint;
+                const double Elevation = FMath::Clamp(
+                    Delta.Rotation().Pitch + Ballistics.Pitch * PendingShot.ProjectileMultipliers.Ballistic.PitchMult,
+                    -89.9, 89.9);
+                const double Rise = Delta.Size2D() * FMath::Tan(FMath::DegreesToRadians(Elevation));
+                const double Gravity = 2.0 * (Delta.Z - Rise) / FMath::Square(FlightSeconds);
+                if (Gravity < -KINDA_SMALL_NUMBER)
+                {
+                    PendingShot.ProjectileMultipliers.Ballistic.GravityMult = Gravity / Ballistics.Gravity;
+                    ImpactPoint = PendingShot.Request.AimWorldLocation;
+                    ImpactTarget.Reset();
+                    TargetVelocity = FVector::ZeroVector;
+                }
+            }
             ProjectileSubsystem->SpawnProjectile_Ballistic(
                 CommandBuffer,
                 bSuccessful,
@@ -474,12 +504,13 @@ namespace MBSTMobileFirePrivate
                 ProjectileConfig,
                 PendingShot.ProjectileMultipliers,
                 FromPoint,
-                ToPoint,
-                PendingShot.Request.Target,
-                PendingShot.Request.TargetVelocity,
+                ImpactPoint,
+                ImpactTarget,
+                TargetVelocity,
                 PendingShot.Request.Shooter,
                 IgnoreEntities);
             break;
+        }
 
         case EProjectileMoveMode::Tracking:
             ProjectileSubsystem->SpawnProjectile_Tracking(
@@ -755,6 +786,18 @@ void UMBSTMobileFireCombatProcessor::Execute(
             return;
         }
 
+        const int32 ShotsPerSalvo = FMath::Max(FireShared.Profile->ShotsPerSalvo, 1);
+        const UMassBattleProjectileConfigDataAsset* Config = FireShared.ProjectileConfig;
+        const bool bBallisticFromPitch = IsValid(Config)
+            && Config->MovementMode == EProjectileMoveMode::Ballistic
+            && Config->ProjectileMove_Ballistic.SolveMode == EProjectileSolveMode::FromPitch;
+        const bool bAimFromBallisticPitch = bBallisticFromPitch && TurretShared.Layout->bHasBarrelPitch
+            && !FMath::IsNearlyZero(Config->ProjectileMove_Ballistic.Pitch);
+        const float BallisticFlightSeconds = bBallisticFromPitch ? FireShared.Profile->BallisticFlightSeconds : 0.0f;
+        const float PredictionSeconds = BallisticFlightSeconds > 0.0f
+            ? BallisticFlightSeconds : FireShared.TargetPredictionSeconds;
+        const TArray<FVector3f>& SalvoMuzzleOffsets = TurretShared.Layout->SalvoMuzzleOffsets;
+
         TConstArrayView<FLocating> Locations = ChunkContext.GetFragmentView<FLocating>();
         TConstArrayView<FScaling> Scalings = ChunkContext.GetFragmentView<FScaling>();
         TConstArrayView<FCollider> Colliders = ChunkContext.GetFragmentView<FCollider>();
@@ -811,6 +854,17 @@ void UMBSTMobileFireCombatProcessor::Execute(
                     Moving,
                     FireShared.MobilityPolicy);
 
+            if (FireState.RemainingSalvoShots > 0
+                && (FireState.Phase == EMBSTMobileFirePhase::Idle || !FireState.bEnabled
+                    || bCombatSuppressedByLockedMove || !bTargetInRange || FireState.CurrentTarget != Target.Entity))
+            {
+                FireState.RemainingSalvoShots = 0;
+                if (FireState.Phase != EMBSTMobileFirePhase::Idle)
+                {
+                    FireState.CooldownRemainingSeconds = FireShared.CooldownSeconds;
+                }
+            }
+
             if (!FireState.bEnabled)
             {
                 FireState.bMovementHoldRequested = false;
@@ -828,7 +882,7 @@ void UMBSTMobileFireCombatProcessor::Execute(
             if (Target.bValid)
             {
                 AimLocation += FireShared.TargetAimOffset;
-                AimLocation += Target.Velocity * FireShared.TargetPredictionSeconds;
+                AimLocation += Target.Velocity * PredictionSeconds;
                 FireState.CurrentTarget = Target.Entity;
                 FireState.LastTargetWorldLocation = AimLocation;
             }
@@ -837,6 +891,31 @@ void UMBSTMobileFireCombatProcessor::Execute(
                 FireState.CurrentTarget.Reset();
             }
 
+            const auto ResolveTurretAim = [&](const FTransform& RootWorld)
+            {
+                const UMBSTSingleTurretAsset& Layout = *TurretShared.Layout;
+                MBSTMobileFirePrivate::FAimSolution Aim =
+                    MBSTMobileFirePrivate::ComputeDesiredTurretAim(Layout, RootWorld, AimLocation);
+                if (bAimFromBallisticPitch)
+                {
+                    const FTransform Muzzle = Layout.CalculateMuzzleWorldTransform(
+                        RootWorld, Aim.ClampedYawDegrees, TurretState.CurrentPitchDegrees, TurretState.RecoilNormalized);
+                    const FVector LaunchTarget = BallisticFlightSeconds > 0.0f ? AimLocation : Target.Location;
+                    FRotator Launch = (LaunchTarget - Muzzle.GetLocation()).Rotation();
+                    Launch.Pitch = FMath::Clamp(Launch.Pitch + Config->ProjectileMove_Ballistic.Pitch
+                        * FireShared.ProjectileMultipliers.Ballistic.PitchMult, -89.9f, 89.9f);
+                    const FQuat Yaw(FVector(Layout.TurretAxisObjectSpace).GetSafeNormal(SMALL_NUMBER, FVector::UpVector),
+                        FMath::DegreesToRadians(Aim.ClampedYawDegrees));
+                    const FVector LocalLaunch = Yaw.UnrotateVector(
+                        RootWorld.InverseTransformVectorNoScale(Launch.Vector()));
+                    Aim.RawPitchDegrees = MBSTMobileFirePrivate::SignedAngleDegrees(
+                        FVector(Layout.BarrelForwardAxisObjectSpace), LocalLaunch, FVector(Layout.BarrelAxisObjectSpace));
+                    Layout.ClampAngles(Aim.RawYawDegrees, Aim.RawPitchDegrees, Aim.ClampedYawDegrees, Aim.ClampedPitchDegrees);
+                    // The shot uses the reachable muzzle elevation selected by these limits.
+                    Aim.RawPitchDegrees = Aim.ClampedPitchDegrees;
+                }
+                return Aim;
+            };
             bool bAimAligned = false;
             if (Target.bValid)
             {
@@ -858,11 +937,7 @@ void UMBSTMobileFireCombatProcessor::Execute(
                     const FTransform RootWorld = UMBSTSingleTurretAsset::CalculateMeshRootWorldTransform(
                         Locating, Rotating, Scaling, &Collider, &Move, &Moving, &Visualize ,
                                             ResolvedRendererOffsets.Find(Visualize.RendererClass)  , true );
-                    const MBSTMobileFirePrivate::FAimSolution Aim =
-                        MBSTMobileFirePrivate::ComputeDesiredTurretAim(
-                            *TurretShared.Layout,
-                            RootWorld,
-                            AimLocation);
+                    const MBSTMobileFirePrivate::FAimSolution Aim = ResolveTurretAim(RootWorld);
                     TurretState.TargetYawDegrees = 0.0f;
                     TurretState.TargetPitchDegrees = Aim.ClampedPitchDegrees;
                     MBSTMobileFirePrivate::UpdateTurretMotion(
@@ -881,11 +956,7 @@ void UMBSTMobileFireCombatProcessor::Execute(
                     const FTransform RootWorld = UMBSTSingleTurretAsset::CalculateMeshRootWorldTransform(
                         Locating, Rotating, Scaling, &Collider, &Move, &Moving, &Visualize ,
                                             ResolvedRendererOffsets.Find(Visualize.RendererClass)  , true );
-                    const MBSTMobileFirePrivate::FAimSolution Aim =
-                        MBSTMobileFirePrivate::ComputeDesiredTurretAim(
-                            *TurretShared.Layout,
-                            RootWorld,
-                            AimLocation);
+                    const MBSTMobileFirePrivate::FAimSolution Aim = ResolveTurretAim(RootWorld);
                     TurretState.TargetYawDegrees = Aim.ClampedYawDegrees;
                     TurretState.TargetPitchDegrees = Aim.ClampedPitchDegrees;
                     MBSTMobileFirePrivate::UpdateTurretMotion(
@@ -993,28 +1064,37 @@ void UMBSTMobileFireCombatProcessor::Execute(
                 continue;
             }
 
-            if (FireState.Phase != EMBSTMobileFirePhase::Windup)
+            if (FireState.RemainingSalvoShots == 0)
             {
-                FireState.Phase = EMBSTMobileFirePhase::Windup;
-                FireState.PhaseTimeSeconds = 0.0f;
-            }
+                if (FireState.Phase != EMBSTMobileFirePhase::Windup)
+                {
+                    FireState.Phase = EMBSTMobileFirePhase::Windup;
+                    FireState.PhaseTimeSeconds = 0.0f;
+                }
 
-            FireState.PhaseTimeSeconds += DeltaSeconds;
-            if (FireState.PhaseTimeSeconds + KINDA_SMALL_NUMBER < FireShared.WindupSeconds)
-            {
-                continue;
+                FireState.PhaseTimeSeconds += DeltaSeconds;
+                if (FireState.PhaseTimeSeconds + KINDA_SMALL_NUMBER < FireShared.WindupSeconds)
+                {
+                    continue;
+                }
+                FireState.RemainingSalvoShots = ShotsPerSalvo;
             }
 
             const FTransform RootWorld = UMBSTSingleTurretAsset::CalculateMeshRootWorldTransform(
                 Locating, Rotating, Scaling, &Collider, &Move, &Moving, &Visualize ,
                                     ResolvedRendererOffsets.Find(Visualize.RendererClass)  , true );
             const float PreShotRecoil = TurretState.RecoilNormalized;
-            const FTransform MuzzleWorld =
+            FTransform MuzzleWorld =
                 TurretShared.Layout->CalculateMuzzleWorldTransform(
                     RootWorld,
                     TurretState.CurrentYawDegrees,
                     TurretState.CurrentPitchDegrees,
                     PreShotRecoil);
+            if (!SalvoMuzzleOffsets.IsEmpty())
+            {
+                const int32 MuzzleIndex = static_cast<uint64>(FireState.ShotSequence) % SalvoMuzzleOffsets.Num();
+                MuzzleWorld.AddToTranslation(MuzzleWorld.TransformVector(FVector(SalvoMuzzleOffsets[MuzzleIndex])));
+            }
 
             TurretState.RecoilNormalized = FMath::Clamp(
                 FireShared.RecoilNormalizedOnFire,
@@ -1022,7 +1102,9 @@ void UMBSTMobileFireCombatProcessor::Execute(
                 1.0f);
             FireState.Phase = EMBSTMobileFirePhase::Firing;
             FireState.PhaseTimeSeconds = 0.0f;
-            FireState.CooldownRemainingSeconds = FireShared.CooldownSeconds;
+            --FireState.RemainingSalvoShots;
+            FireState.CooldownRemainingSeconds = FireState.RemainingSalvoShots == 0
+                ? FireShared.CooldownSeconds : 0.0f;
             ++FireState.ShotSequence;
 
             if (FireShared.MobilityPolicy != EMBSTFireMobilityPolicy::AimAndFireWhileMoving)
@@ -1048,6 +1130,14 @@ void UMBSTMobileFireCombatProcessor::Execute(
                 PendingShot.bSpawnProjectile = FireShared.bSpawnMassBattleProjectile;
                 PendingShot.ProjectileConfig = FireShared.ProjectileConfig;
                 PendingShot.ProjectileMultipliers = FireShared.ProjectileMultipliers;
+                if (bAimFromBallisticPitch)
+                {
+                    const FVector LaunchTarget = BallisticFlightSeconds > 0.0f ? AimLocation : Target.Location;
+                    const float TargetPitch = (LaunchTarget - MuzzleWorld.GetLocation()).Rotation().Pitch;
+                    const float MuzzlePitch = MuzzleWorld.GetRotation().GetForwardVector().Rotation().Pitch;
+                    PendingShot.ProjectileMultipliers.Ballistic.PitchMult =
+                        (MuzzlePitch - TargetPitch) / Config->ProjectileMove_Ballistic.Pitch;
+                }
                 PendingShot.bEmitFireRequest = FireShared.bEmitFireRequest;
                 PendingShot.bBroadcastBlueprintFireEvent =
                     FireShared.bBroadcastBlueprintFireEvent;

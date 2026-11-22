@@ -11,6 +11,7 @@
 #include "MassBattleATTBakeLibrary.h"
 #include "MassBattleATTDataAsset.h"
 #include "Animation/AnimationAsset.h"
+#include "AnimationRuntime.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Components/ChildActorComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
@@ -20,6 +21,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "DataAssets/MassBattleAgentConfigDataAsset.h"
 #include "Editor.h"
+#include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshSocket.h"
 #include "GameFramework/Actor.h"
@@ -51,8 +53,13 @@
 #include "StaticMeshOperations.h"
 #include "StructUtils/InstancedStruct.h"
 #include "UObject/Package.h"
+#include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectIterator.h"
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 
 namespace MBSTEditorPrivate
 {
@@ -489,6 +496,55 @@ namespace MBSTEditorPrivate
         if (Components.IsEmpty())
         {
             return nullptr;
+        }
+
+        struct FSavedStaticMesh
+        {
+            UStaticMeshComponent* Component;
+            UStaticMesh* Mesh;
+        };
+        TArray<FSavedStaticMesh> SavedMeshes;
+        TArray<TStrongObjectPtr<UStaticMesh>> FullMeshes;
+        TMap<UStaticMesh*, UStaticMesh*> FullMeshBySource;
+        ON_SCOPE_EXIT
+        {
+            for (const FSavedStaticMesh& Saved : SavedMeshes)
+            {
+                if (IsValid(Saved.Component))
+                {
+                    Saved.Component->SetStaticMesh(Saved.Mesh);
+                }
+            }
+        };
+        for (UMeshComponent* Component : Components)
+        {
+            UStaticMeshComponent* StaticComponent = Cast<UStaticMeshComponent>(Component);
+            UStaticMesh* SourceMesh = StaticComponent ? StaticComponent->GetStaticMesh() : nullptr;
+            if (!SourceMesh || !SourceMesh->GetNaniteSettings().bEnabled)
+            {
+                continue;
+            }
+            UStaticMesh** Existing = FullMeshBySource.Find(SourceMesh);
+            UStaticMesh* FullMesh = Existing ? *Existing : nullptr;
+            if (!FullMesh)
+            {
+                FullMesh = DuplicateObject<UStaticMesh>(SourceMesh, GetTransientPackage());
+                if (!FullMesh)
+                {
+                    OutMessages.Add(FString::Printf(TEXT("Could not copy source mesh '%s'."), *SourceMesh->GetName()));
+                    return nullptr;
+                }
+                FullMeshes.Emplace(FullMesh);
+                FullMesh->GetNaniteSettings().bEnabled = false;
+                FullMesh->Build(false);
+                FullMeshBySource.Add(SourceMesh, FullMesh);
+            }
+            if (!StaticComponent->SetStaticMesh(FullMesh))
+            {
+                OutMessages.Add(FString::Printf(TEXT("Could not use full source mesh '%s'."), *SourceMesh->GetName()));
+                return nullptr;
+            }
+            SavedMeshes.Add({ StaticComponent, SourceMesh });
         }
 
         struct FSavedVisibility
@@ -2569,6 +2625,81 @@ bool UMBSTSingleTurretEditorLibrary::ConfigurePerformanceNormalSwitch(
     return true;
 }
 
+bool UMBSTSingleTurretEditorLibrary::AlignLayoutFromSourceSkeleton(
+    UMBSTSingleTurretAsset* Layout,
+    USkeletalMesh* SourceMesh,
+    FName TurretBone,
+    FName BarrelBone,
+    FName MuzzleBone,
+    FString& OutMessage)
+{
+    OutMessage.Reset();
+    if (!IsValid(SourceMesh))
+    {
+        OutMessage = TEXT("The source skeletal mesh is required.");
+        return false;
+    }
+
+    const FReferenceSkeleton& Skeleton = SourceMesh->GetRefSkeleton();
+    const int32 TurretIndex = Skeleton.FindBoneIndex(TurretBone);
+    const int32 BarrelIndex = Skeleton.FindBoneIndex(BarrelBone);
+    const int32 MuzzleIndex = Skeleton.FindBoneIndex(MuzzleBone);
+    if (TurretIndex == INDEX_NONE || BarrelIndex == INDEX_NONE || MuzzleIndex == INDEX_NONE)
+    {
+        OutMessage = TEXT("The source skeletal mesh does not contain all requested bones.");
+        return false;
+    }
+
+    const FTransform Turret = FAnimationRuntime::GetComponentSpaceTransformRefPose(Skeleton, TurretIndex);
+    const FTransform Barrel = FAnimationRuntime::GetComponentSpaceTransformRefPose(Skeleton, BarrelIndex);
+    const FTransform Muzzle = FAnimationRuntime::GetComponentSpaceTransformRefPose(Skeleton, MuzzleIndex);
+    return AlignLayoutFromSourcePositions(Layout, Turret.GetLocation(), Barrel.GetLocation(), Muzzle.GetLocation(), OutMessage);
+}
+
+bool UMBSTSingleTurretEditorLibrary::AlignLayoutFromSourcePositions(
+    UMBSTSingleTurretAsset* Layout,
+    FVector TurretPosition,
+    FVector BarrelPosition,
+    FVector MuzzlePosition,
+    FString& OutMessage)
+{
+    OutMessage.Reset();
+    if (!IsValid(Layout) || !IsValid(Layout->ArticulatedMesh) ||
+        TurretPosition.ContainsNaN() || BarrelPosition.ContainsNaN() || MuzzlePosition.ContainsNaN())
+    {
+        OutMessage = TEXT("A layout, its articulated mesh, and finite source positions are required.");
+        return false;
+    }
+    if (GEditor && GEditor->PlayWorld)
+    {
+        OutMessage = TEXT("Stop the active play session before editing the layout.");
+        return false;
+    }
+    UStaticMesh* Mesh = Layout->ArticulatedMesh;
+
+    Layout->Modify();
+    Layout->TurretPivotObjectSpace = FVector3f(TurretPosition);
+    Layout->BarrelPivotObjectSpace = FVector3f(BarrelPosition);
+    Layout->MuzzleTransformObjectSpace.SetTranslation(FVector3f(MuzzlePosition));
+    Layout->PostEditChange();
+    Layout->MarkPackageDirty();
+
+    const auto UpdateSocket = [Mesh](const FName Name, const FVector& Location)
+    {
+        if (const UStaticMeshSocket* Socket = Mesh->FindSocket(Name))
+        {
+            const FTransform Transform(Socket->RelativeRotation, Location, Socket->RelativeScale);
+            MBSTEditorPrivate::UpsertSocket(Mesh, Name, Transform);
+        }
+    };
+    UpdateSocket(TEXT("MBST_TurretPivot"), TurretPosition);
+    UpdateSocket(TEXT("MBST_BarrelPivot"), BarrelPosition);
+    UpdateSocket(TEXT("MBST_Muzzle"), MuzzlePosition);
+
+    OutMessage = TEXT("Aligned the layout and existing sockets to the source skeleton.");
+    return true;
+}
+
 bool UMBSTSingleTurretEditorLibrary::ConfigureArticulationMaterialInstance(
     UMaterialInstanceConstant* MaterialInstance,
     UMBSTSingleTurretAsset* Layout,
@@ -3174,3 +3305,47 @@ bool UMBSTSingleTurretEditorLibrary::ConfigureAndBakeAnimToTexture(
     }
     return bBaked;
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FMBSTNaniteSourceGeometryTest,
+    "MassBattle.SingleTurret.Authoring.NaniteSourceGeometry",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMBSTNaniteSourceGeometryTest::RunTest(const FString& Parameters)
+{
+    UStaticMesh* Sphere = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+    if (!TestNotNull(TEXT("Source sphere"), Sphere)) return false;
+
+    TStrongObjectPtr<UStaticMesh> Source(DuplicateObject<UStaticMesh>(Sphere, GetTransientPackage()));
+    Source->GetNaniteSettings().bEnabled = true;
+    Source->GetNaniteSettings().FallbackTarget = ENaniteFallbackTarget::PercentTriangles;
+    Source->GetNaniteSettings().FallbackPercentTriangles = 0.2f;
+    Source->Build(false);
+    const int32 FallbackTriangles = Source->GetNumTriangles(0);
+
+    TStrongObjectPtr<UStaticMesh> Full(DuplicateObject<UStaticMesh>(Source.Get(), GetTransientPackage()));
+    Full->GetNaniteSettings().bEnabled = false;
+    Full->Build(false);
+    const int32 FullTriangles = Full->GetNumTriangles(0);
+    if (!TestTrue(TEXT("Nanite source has a simplified fallback"), FallbackTriangles < FullTriangles)) return false;
+
+    TStrongObjectPtr<UStaticMeshComponent> Component(NewObject<UStaticMeshComponent>(GetTransientPackage()));
+    Component->SetStaticMesh(Source.Get());
+    FMBSTActorToSingleTurretSettings Settings;
+    TArray<FString> Messages;
+    TArray<UMeshComponent*> Components = { Component.Get() };
+    const FString PackageName = TEXT("/Game/__ModelValidationScratch/MV_Nanite_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+    UStaticMesh* Converted = MBSTEditorPrivate::ConvertGroup(Components, FTransform::Identity, PackageName, Settings, Messages);
+    for (const FString& Message : Messages) AddInfo(Message);
+    if (!TestNotNull(TEXT("Converted source mesh"), Converted)) return false;
+    TestEqual(TEXT("Conversion preserves full source triangles"), Converted->GetNumTriangles(0), FullTriangles);
+    TestTrue(TEXT("Original component mesh is restored"), Component->GetStaticMesh() == Source.Get());
+    TestTrue(TEXT("Original mesh keeps Nanite enabled"), Source->GetNaniteSettings().bEnabled);
+    TestEqual(TEXT("Original fallback geometry is unchanged"), Source->GetNumTriangles(0), FallbackTriangles);
+    MBSTEditorPrivate::ReleaseIntermediateMesh(Converted, false, Messages);
+    return !HasAnyErrors();
+}
+#endif
+
+

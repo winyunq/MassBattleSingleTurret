@@ -30,12 +30,15 @@ public class MassBattleSingleTurretEditor : ModuleRules
             "MeshUtilities",
             "MeshDescription",
             "StaticMeshDescription",
+            "SkeletalMeshDescription",
+            "AnimationCore",
             "MaterialEditor",
             "RHI",
             "NiagaraEditor",
             "NiagaraCore",
             "MassBattleATTEditor",
-            "MassAPI"
+            "MassAPI",
+            "ToolsetRegistry"
         });
     }
 }

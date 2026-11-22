@@ -29,6 +29,11 @@
     {
       "Name": "Niagara",
       "Enabled": true
+    },
+    {
+      "Name": "ToolsetRegistry",
+      "Enabled": true,
+      "TargetAllowList": ["Editor"]
     }
   ]
 }

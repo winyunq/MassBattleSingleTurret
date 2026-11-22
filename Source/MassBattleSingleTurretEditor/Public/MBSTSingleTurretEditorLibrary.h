@@ -19,6 +19,7 @@ class UMBSTSingleTurretAsset;
 class UMBSTSingleTurretAuthoringComponent;
 class UNiagaraSystem;
 class USceneComponent;
+class USkeletalMesh;
 class USkeletalMeshComponent;
 class UStaticMesh;
 
@@ -74,6 +75,21 @@ public:
         const FString& PackagePath,
         const FString& AssetName,
         const FMBSTActorToSingleTurretSettings& Settings);
+
+    static bool AlignLayoutFromSourceSkeleton(
+        UMBSTSingleTurretAsset* Layout,
+        USkeletalMesh* SourceMesh,
+        FName TurretBone,
+        FName BarrelBone,
+        FName MuzzleBone,
+        FString& OutMessage);
+
+    static bool AlignLayoutFromSourcePositions(
+        UMBSTSingleTurretAsset* Layout,
+        FVector TurretPosition,
+        FVector BarrelPosition,
+        FVector MuzzlePosition,
+        FString& OutMessage);
 
     UFUNCTION(BlueprintPure, Category = "MassBattle|Single Turret|Editor")
     static FMBSTAssetValidationResult ValidateActorForSingleTurretConversion(

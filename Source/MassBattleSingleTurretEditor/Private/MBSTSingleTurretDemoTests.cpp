@@ -12,7 +12,9 @@
 #include "DataAssets/MassBattleProjectileConfigDataAsset.h"
 #include "Components/ActorComponent.h"
 #include "Engine/Blueprint.h"
+#include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshSocket.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Fragments/Team.h"
@@ -31,6 +33,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "ReferenceSkeleton.h"
 #include "NiagaraMeshRendererProperties.h"
 #include "NiagaraSystem.h"
 #include "StaticMeshAttributes.h"
@@ -1563,6 +1566,65 @@ bool FMBSTPackingPerformanceTest::RunTest(const FString& Parameters)
 
     TestTrue(TEXT("Packing benchmark produced a finite positive duration"),
         FMath::IsFinite(MedianNanosecondsPerEntity) && MedianNanosecondsPerEntity > 0.0);
+    return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FMBSTSourceSkeletonAlignmentTest,
+    "MassBattle.SingleTurret.Authoring.SourceSkeletonAlignment",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMBSTSourceSkeletonAlignmentTest::RunTest(const FString& Parameters)
+{
+    UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+    if (!TestNotNull(TEXT("Source cube"), Cube))
+    {
+        return false;
+    }
+
+    USkeletalMesh* Source = NewObject<USkeletalMesh>(GetTransientPackage());
+    {
+        FReferenceSkeletonModifier Modifier(Source->GetRefSkeleton(), nullptr);
+        Modifier.Add(FMeshBoneInfo(TEXT("Root"), TEXT("Root"), INDEX_NONE), FTransform::Identity);
+        Modifier.Add(FMeshBoneInfo(TEXT("Turret_Yaw"), TEXT("Turret_Yaw"), 0), FTransform(FVector(10.0, -20.0, 30.0)));
+        Modifier.Add(FMeshBoneInfo(TEXT("Gun_Pitch"), TEXT("Gun_Pitch"), 1), FTransform(FVector(20.0, 0.0, 10.0)));
+        Modifier.Add(FMeshBoneInfo(TEXT("FX_Muzzle"), TEXT("FX_Muzzle"), 2), FTransform(FVector(40.0, 0.0, 0.0)));
+    }
+
+    UStaticMesh* Mesh = DuplicateObject<UStaticMesh>(Cube, GetTransientPackage());
+    UMBSTSingleTurretAsset* Layout = NewObject<UMBSTSingleTurretAsset>(GetTransientPackage());
+    Layout->ArticulatedMesh = Mesh;
+    const auto AddSocket = [Mesh](const FName Name)
+    {
+        UStaticMeshSocket* Socket = NewObject<UStaticMeshSocket>(Mesh);
+        Socket->SocketName = Name;
+        Socket->RelativeRotation = FRotator(0.0, 25.0, 0.0);
+        Mesh->AddSocket(Socket);
+    };
+    AddSocket(TEXT("MBST_TurretPivot"));
+    AddSocket(TEXT("MBST_BarrelPivot"));
+    AddSocket(TEXT("MBST_Muzzle"));
+
+    FString Message;
+    TestFalse(TEXT("Missing source bone is rejected"), UMBSTSingleTurretEditorLibrary::AlignLayoutFromSourceSkeleton(
+        Layout, Source, TEXT("Turret_Yaw"), TEXT("Gun_Pitch"), TEXT("Missing"), Message));
+    TestTrue(TEXT("Failed alignment leaves layout unchanged"), Layout->TurretPivotObjectSpace.IsNearlyZero());
+    if (!TestTrue(TEXT("Source alignment succeeds"), UMBSTSingleTurretEditorLibrary::AlignLayoutFromSourceSkeleton(
+        Layout, Source, TEXT("Turret_Yaw"), TEXT("Gun_Pitch"), TEXT("FX_Muzzle"), Message)))
+    {
+        return false;
+    }
+
+    const FVector Turret(10.0, -20.0, 30.0), Barrel(30.0, -20.0, 40.0), Muzzle(70.0, -20.0, 40.0);
+    TestTrue(TEXT("Turret pivot follows the source bone"), FVector(Layout->TurretPivotObjectSpace).Equals(Turret, 0.01));
+    TestTrue(TEXT("Barrel pivot follows the source bone"), FVector(Layout->BarrelPivotObjectSpace).Equals(Barrel, 0.01));
+    TestTrue(TEXT("Muzzle follows the source bone"), FVector(Layout->MuzzleTransformObjectSpace.GetTranslation()).Equals(Muzzle, 0.01));
+    const UStaticMeshSocket* Socket = Mesh->FindSocket(TEXT("MBST_Muzzle"));
+    if (TestNotNull(TEXT("Muzzle socket remains available"), Socket))
+    {
+        TestTrue(TEXT("Muzzle socket follows the source bone"), Socket->RelativeLocation.Equals(Muzzle, 0.01));
+        TestTrue(TEXT("Existing socket rotation is preserved"), Socket->RelativeRotation.Equals(FRotator(0.0, 25.0, 0.0), 0.01));
+    }
     return !HasAnyErrors();
 }
 

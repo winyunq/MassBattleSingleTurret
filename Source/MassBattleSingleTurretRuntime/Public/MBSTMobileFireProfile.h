@@ -111,4 +111,10 @@ public:
     /** Preserve the current MoveTo goal instead of replacing it with a chase goal. */
     UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "MassBattle Compatibility")
     bool bDisableBuiltInChase = true;
+
+    UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Timing", meta = (ClampMin = "1"))
+    int32 ShotsPerSalvo = 1;
+
+    UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Projectile", meta = (ClampMin = "0.0", Units = "s"))
+    float BallisticFlightSeconds = 0.0f;
 };
