@@ -9,6 +9,10 @@
 #include "DataAssets/MassBattleProjectileConfigDataAsset.h"
 #include "Engine/World.h"
 #include "Fragments/Collider.h"
+#include "Fragments/Attack.h"
+#include "Fragments/Damage.h"
+#include "Fragments/Debuff.h"
+#include "Subsystems/MassBattleHostSubsystem.h"
 #include "Fragments/Death.h"
 #include "Fragments/Determinism.h"
 #include "Fragments/Health.h"
@@ -53,6 +57,7 @@ namespace MBSTMobileFirePrivate
     struct FPendingShot
     {
         FMBSTFireRequest Request;
+        bool bDirect = false;
         bool bSpawnProjectile = false;
         UMassBattleProjectileConfigDataAsset* ProjectileConfig = nullptr;
         FProjectileMultipliers ProjectileMultipliers;
@@ -699,7 +704,7 @@ void UMBSTMobileFireCombatProcessor::ConfigureQueries(
 {
     FEntityQueryBuilder(EntityQuery)
         .All<FMBSTSingleTurretTag, FMBSTMobileFireTag>()
-        .All<FLocating, FScaling, FCollider, FMove, FMoving, FTracing, FVisualize>(MARO)
+        .All<FLocating, FScaling, FCollider, FMove, FMoving, FTracing, FVisualize, FAttack>(MARO)
         .All<FRotating, FStyleType, FMBSTSingleTurretState, FMBSTMobileFireState>(MARW)
         .All<FMBSTSingleTurretShared, FMBSTMobileFireShared>(MARO)
         .RegisterWithProcessor(*this);
@@ -798,6 +803,7 @@ void UMBSTMobileFireCombatProcessor::Execute(
             ? BallisticFlightSeconds : FireShared.TargetPredictionSeconds;
         const TArray<FVector3f>& SalvoMuzzleOffsets = TurretShared.Layout->SalvoMuzzleOffsets;
 
+        const auto Attacks = ChunkContext.GetFragmentView<FAttack>();
         TConstArrayView<FLocating> Locations = ChunkContext.GetFragmentView<FLocating>();
         TConstArrayView<FScaling> Scalings = ChunkContext.GetFragmentView<FScaling>();
         TConstArrayView<FCollider> Colliders = ChunkContext.GetFragmentView<FCollider>();
@@ -811,6 +817,10 @@ void UMBSTMobileFireCombatProcessor::Execute(
 
         for (int32 EntityIndex = 0; EntityIndex < ChunkContext.GetNumEntities(); ++EntityIndex)
         {
+            const FAttack& Attack = Attacks[EntityIndex];
+            const bool bDirect = !Attack.bEnable && Attack.TimeOfHitAction == EAttackMode::ApplyDMG
+                && Attack.SpawnProjectile.IsEmpty() && Attack.SpawnFx.ContainsByPredicate(
+                    [](const FFxConfig_Attack& Fx){ return Fx.bEnable && Fx.SubType_Index == 192; });
             const FLocating& Locating = Locations[EntityIndex];
             const FScaling& Scaling = Scalings[EntityIndex];
             const FCollider& Collider = Colliders[EntityIndex];
@@ -882,7 +892,7 @@ void UMBSTMobileFireCombatProcessor::Execute(
             if (Target.bValid)
             {
                 AimLocation += FireShared.TargetAimOffset;
-                AimLocation += Target.Velocity * PredictionSeconds;
+                if (!bDirect) AimLocation += Target.Velocity * PredictionSeconds;
                 FireState.CurrentTarget = Target.Entity;
                 FireState.LastTargetWorldLocation = AimLocation;
             }
@@ -896,7 +906,7 @@ void UMBSTMobileFireCombatProcessor::Execute(
                 const UMBSTSingleTurretAsset& Layout = *TurretShared.Layout;
                 MBSTMobileFirePrivate::FAimSolution Aim =
                     MBSTMobileFirePrivate::ComputeDesiredTurretAim(Layout, RootWorld, AimLocation);
-                if (bAimFromBallisticPitch)
+                if (!bDirect && bAimFromBallisticPitch)
                 {
                     const FTransform Muzzle = Layout.CalculateMuzzleWorldTransform(
                         RootWorld, Aim.ClampedYawDegrees, TurretState.CurrentPitchDegrees, TurretState.RecoilNormalized);
@@ -1127,10 +1137,11 @@ void UMBSTMobileFireCombatProcessor::Execute(
                 PendingShot.Request.MobilityPolicy = FireShared.MobilityPolicy;
                 PendingShot.Request.Profile = FireShared.Profile;
                 PendingShot.Request.ShotSequence = FireState.ShotSequence;
-                PendingShot.bSpawnProjectile = FireShared.bSpawnMassBattleProjectile;
+                PendingShot.bDirect = bDirect;
+                PendingShot.bSpawnProjectile = !bDirect && FireShared.bSpawnMassBattleProjectile;
                 PendingShot.ProjectileConfig = FireShared.ProjectileConfig;
                 PendingShot.ProjectileMultipliers = FireShared.ProjectileMultipliers;
-                if (bAimFromBallisticPitch)
+                if (!bDirect && bAimFromBallisticPitch)
                 {
                     const FVector LaunchTarget = BallisticFlightSeconds > 0.0f ? AimLocation : Target.Location;
                     const float TargetPitch = (LaunchTarget - MuzzleWorld.GetLocation()).Rotation().Pitch;
@@ -1182,10 +1193,41 @@ void UMBSTMobileFireCombatProcessor::Execute(
 
     for (MBSTMobileFirePrivate::FPendingShot& PendingShot : PendingShots)
     {
+        // A turret owns the firing cadence even with the built-in Attack disabled.
+        // Consume its exported direct-fire config before any projectile allocation.
+        const auto& Shot = PendingShot.Request;
+        const FAttack* Direct = MassAPI->GetFragmentPtr<FAttack>(Shot.Shooter);
+        if (PendingShot.bDirect && Direct)
+        {
+            const FVector Origin = Shot.MuzzleWorld.GetLocation();
+            const FVector End = Shot.TargetWorldLocation;
+            const FDamage* Damage = MassAPI->GetFragmentPtr<FDamage>(Shot.Shooter);
+            const FDebuff* Debuff = MassAPI->GetFragmentPtr<FDebuff>(Shot.Shooter);
+            TArray<FDmgResult> Results;
+            if (Damage && MassAPI->IsValid(Shot.Target))
+            {
+                MassBattle->ApplyPointDamageAndDebuff(Context, FEntityArray(TArray<FEntityHandle>{Shot.Target}),
+                    FEntityArray(), Shot.Shooter, Shot.Shooter, Origin, FDamage_Point(*Damage),
+                    Debuff ? FDebuff_Point(*Debuff) : FDebuff_Point(), Results, End);
+                FSpawnFrame Frame;
+                Frame.Context = &Context;
+                Frame.OwnerEntity = Shot.Shooter;
+                Frame.TargetEntity = Shot.Target;
+                Frame.SelfLocation = Origin;
+                Frame.SelfQuat = (End-Origin).ToOrientationQuat();
+                Frame.SelfRelativeQuat = Frame.SelfQuat;
+                Frame.TargetLocation = Frame.ToPoint = End;
+                int32 Seq = 0;
+                MassBattle->GetMassBattleHostSubsystem()->SpawnFxBatchWithOrigin(Frame, Direct->SpawnFx, Seq);
+            }
+            if (FParse::Param(FCommandLine::Get(), TEXT("CaptureBatchAcceptance")))
+                UE_LOG(LogTemp, Display, TEXT("FX9_DIRECT turret style=%d projectile=0 damageResults=%d"), Direct->SpawnFx[0].StyleType_Index, Results.Num());
+        }
         // Projectile entities must be created through the execution context's
         // command buffer: synchronous BuildEntity is forbidden while Mass is
         // processing this processor.
-        MBSTMobileFirePrivate::SpawnMassBattleProjectile(
+        if (PendingShot.bSpawnProjectile)
+            MBSTMobileFirePrivate::SpawnMassBattleProjectile(
             PendingShot,
             Context.Defer(),
             ProjectileSubsystem);

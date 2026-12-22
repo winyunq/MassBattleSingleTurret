@@ -72,14 +72,7 @@ FTransform UMBSTSingleTurretAsset::CalculateMeshRootWorldTransform(
         }
     }
 
-    FVector MeshLocation = Location.Location;
-    if (Collider)
-    {
-        const float HalfHeight = (Collider->Height * 0.5f + Collider->Radius) * Scaling.Scale;
-        const FQuat PhysicsRotation = EntityRotation * FQuat(Collider->RelativeRotation.Quaternion());
-        MeshLocation -= PhysicsRotation.RotateVector(FVector(0.0, 0.0, HalfHeight));
-    }
-    MeshLocation += Facing.RotateVector(Combined.GetLocation());
+    const FVector MeshLocation = Location.Location + Facing.RotateVector(Combined.GetLocation());
     return FTransform(
         Facing * Combined.GetRotation(),
         MeshLocation,

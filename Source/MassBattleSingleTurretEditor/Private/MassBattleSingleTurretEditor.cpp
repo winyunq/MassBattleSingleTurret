@@ -4,6 +4,7 @@
 #include "MBSTSingleTurretAsset.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Editor.h"
+#include "AssetRegistry/AssetRegistryModule.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -49,7 +50,7 @@ FString UMBSTSingleTurretToolset::InspectMeshLOD0(UStaticMesh* Mesh)
 UStaticMesh* UMBSTSingleTurretToolset::CaptureSourceReference(USkeletalMesh* SourceSkeleton, const FString& PackageName)
 {
     UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
-    if (!IsValid(SourceSkeleton) || !World || !FPackageName::IsValidLongPackageName(PackageName)) return nullptr;
+    if (!IsValid(SourceSkeleton) || !World || !FPackageName::IsValidLongPackageName(PackageName, PackageName.StartsWith(TEXT("/Temp/")))) return nullptr;
     FActorSpawnParameters Parameters;
     Parameters.ObjectFlags = RF_Transient;
     AActor* Actor = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform::Identity, Parameters);
@@ -65,9 +66,19 @@ UStaticMesh* UMBSTSingleTurretToolset::CaptureSourceReference(USkeletalMesh* Sou
         .ConvertMeshesToStaticMesh(Components, FTransform::Identity, PackageName);
 }
 
+static FString RestoreGeometry(UMBSTSingleTurretAsset* Layout, UStaticMesh* SourceMesh,
+    USkeletalMesh* SourceSkeleton, FName TurretBone, FName BarrelBone, bool bPreserveRendererMaterials, bool& bUpdated);
+
 FString UMBSTSingleTurretToolset::RestoreRigidSourceGeometry(
     UMBSTSingleTurretAsset* Layout, UStaticMesh* SourceMesh, USkeletalMesh* SourceSkeleton,
     FName TurretBone, FName BarrelBone)
+{
+    bool bUpdated = false;
+    return RestoreGeometry(Layout, SourceMesh, SourceSkeleton, TurretBone, BarrelBone, false, bUpdated);
+}
+
+static FString RestoreGeometry(UMBSTSingleTurretAsset* Layout, UStaticMesh* SourceMesh,
+    USkeletalMesh* SourceSkeleton, FName TurretBone, FName BarrelBone, bool bPreserveRendererMaterials, bool& bUpdated)
 {
     UStaticMesh* TargetMesh = IsValid(Layout) ? Layout->ArticulatedMesh.Get() : nullptr;
     if (!IsValid(TargetMesh) || !IsValid(SourceMesh) || !IsValid(SourceSkeleton) ||
@@ -183,7 +194,7 @@ FString UMBSTSingleTurretToolset::RestoreRigidSourceGeometry(
         const int32 SectionIndex = Sections.Num();
         const int32 Index = SourceMesh->GetSectionInfoMap().Get(0, SectionIndex).MaterialIndex;
         if (!SourceMaterials.IsValidIndex(Index) || !TargetMaterials.IsValidIndex(Index) ||
-            SourceMaterials[Index].MaterialInterface != TargetMaterials[Index].MaterialInterface)
+            (!bPreserveRendererMaterials && SourceMaterials[Index].MaterialInterface != TargetMaterials[Index].MaterialInterface))
         {
             return TEXT("Source and target material slots do not match.");
         }
@@ -240,6 +251,7 @@ FString UMBSTSingleTurretToolset::RestoreRigidSourceGeometry(
     TargetMesh->Build(false);
     TargetMesh->PostEditChange();
     TargetMesh->MarkPackageDirty();
+    bUpdated = true;
     return FString::Printf(TEXT("Restored %d source triangles; checked %d existing articulation vertices and corrected %d groups."),
         TriangleCount, VerifiedInstances, CorrectedInstances);
 }
@@ -277,3 +289,33 @@ bool UMBSTSingleTurretToolset::ConfigureMaterialFromLayout(
 }
 
 IMPLEMENT_MODULE(FMassBattleSingleTurretEditorModule, MassBattleSingleTurretEditor)
+
+bool UMBSTSingleTurretEditorLibrary::RefreshRigidGeometry(UMBSTSingleTurretAsset* Layout,
+    USkeletalMesh* Skeleton, FString& OutMessage)
+{
+    static const FName Turret(TEXT("Turret_Yaw")), Barrel(TEXT("Gun_Pitch")), Muzzle(TEXT("FX_Muzzle"));
+    for (const FName Bone : {Turret, Barrel, Muzzle})
+    {
+        if (Skeleton->GetRefSkeleton().FindBoneIndex(Bone) == INDEX_NONE)
+        {
+            OutMessage = TEXT("Rigid layout is missing reference bone ") + Bone.ToString();
+            return false;
+        }
+    }
+    const FString Package = TEXT("/Temp/Reference_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+    UStaticMesh* Reference = UMBSTSingleTurretToolset::CaptureSourceReference(Skeleton, Package);
+    if (!Reference)
+    {
+        OutMessage = TEXT("UE could not convert the source reference pose.");
+        return false;
+    }
+    ON_SCOPE_EXIT
+    {
+        FAssetRegistryModule::AssetDeleted(Reference);
+        Reference->ClearFlags(RF_Public | RF_Standalone);
+        Reference->GetOutermost()->SetDirtyFlag(false);
+    };
+    bool bUpdated = false;
+    OutMessage = RestoreGeometry(Layout, Reference, Skeleton, Turret, Barrel, true, bUpdated);
+    return bUpdated && AlignLayoutFromSourceSkeleton(Layout, Skeleton, Turret, Barrel, Muzzle, OutMessage);
+}

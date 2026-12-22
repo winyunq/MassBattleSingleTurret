@@ -206,4 +206,10 @@ public:
         UStaticMesh* ArticulatedMesh,
         bool bRunBake,
         FString& OutMessage);
+
+    UFUNCTION(BlueprintCallable, Category = "MassBattle|Single Turret|Editor")
+static bool BakeExportedLayout(UMassBattleAgentConfigDataAsset* Unit, UStaticMesh* Mesh, float Scale, TArray<UObject*>& OutAssets, FString& OutMessage);
+
+    static bool RefreshRigidGeometry(UMBSTSingleTurretAsset* Layout, USkeletalMesh* Skeleton,
+        FString& OutMessage);
 };

@@ -2684,19 +2684,10 @@ bool UMBSTSingleTurretEditorLibrary::AlignLayoutFromSourcePositions(
     Layout->PostEditChange();
     Layout->MarkPackageDirty();
 
-    const auto UpdateSocket = [Mesh](const FName Name, const FVector& Location)
-    {
-        if (const UStaticMeshSocket* Socket = Mesh->FindSocket(Name))
-        {
-            const FTransform Transform(Socket->RelativeRotation, Location, Socket->RelativeScale);
-            MBSTEditorPrivate::UpsertSocket(Mesh, Name, Transform);
-        }
-    };
-    UpdateSocket(TEXT("MBST_TurretPivot"), TurretPosition);
-    UpdateSocket(TEXT("MBST_BarrelPivot"), BarrelPosition);
-    UpdateSocket(TEXT("MBST_Muzzle"), MuzzlePosition);
-
-    OutMessage = TEXT("Aligned the layout and existing sockets to the source skeleton.");
+    MBSTEditorPrivate::UpsertSocket(Mesh, TEXT("MBST_TurretPivot"), FTransform(TurretPosition));
+    MBSTEditorPrivate::UpsertSocket(Mesh, TEXT("MBST_BarrelPivot"), FTransform(BarrelPosition));
+    MBSTEditorPrivate::UpsertSocket(Mesh, TEXT("MBST_Muzzle"), FTransform(Layout->MuzzleTransformObjectSpace));
+    OutMessage = TEXT("Aligned the layout and mesh sockets.");
     return true;
 }
 
