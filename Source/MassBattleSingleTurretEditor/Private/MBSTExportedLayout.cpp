@@ -46,23 +46,27 @@ bool UMBSTSingleTurretEditorLibrary::BakeExportedLayout(UMassBattleAgentConfigDa
 
     UMBSTSingleTurretAsset* Layout = Cast<UMBSTSingleTurretAsset>(
         FindOrDuplicate(Source, Stem + TEXT("_BakedScaleTurretLayout")));
-    if (!Layout || Layout == Source)
+    if (!Layout)
     {
         OutMessage = TEXT("Unable to create the baked turret layout.");
         return false;
     }
 
+    const bool bAlreadyBakedLayout = (Layout == Source);
     Layout->Modify();
-    UEngine::CopyPropertiesForUnrelatedObjects(Source, Layout);
-    Layout->ArticulatedMesh = Mesh;
-    Layout->TurretPivotObjectSpace *= Scale;
-    Layout->BarrelPivotObjectSpace *= Scale;
-    Layout->MuzzleTransformObjectSpace.ScaleTranslation(FVector3f(Scale));
-    Layout->MaximumRecoilDistance *= Scale;
-    for (FVector3f& Offset : Layout->SalvoMuzzleOffsets)
+    if (!bAlreadyBakedLayout)
     {
-        Offset *= Scale;
+        UEngine::CopyPropertiesForUnrelatedObjects(Source, Layout);
+        Layout->TurretPivotObjectSpace *= Scale;
+        Layout->BarrelPivotObjectSpace *= Scale;
+        Layout->MuzzleTransformObjectSpace.ScaleTranslation(FVector3f(Scale));
+        Layout->MaximumRecoilDistance *= Scale;
+        for (FVector3f& Offset : Layout->SalvoMuzzleOffsets)
+        {
+            Offset *= Scale;
+        }
     }
+    Layout->ArticulatedMesh = Mesh;
 
     for (int32 Slot = 0; Slot < Mesh->GetStaticMaterials().Num(); ++Slot)
     {
