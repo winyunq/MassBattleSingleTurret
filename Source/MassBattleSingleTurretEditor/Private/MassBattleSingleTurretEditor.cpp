@@ -122,11 +122,20 @@ static FString RestoreGeometry(UMBSTSingleTurretAsset* Layout, UStaticMesh* Sour
     for (const FVertexID Vertex : SkinMesh->Vertices().GetElementIDs())
     {
         const auto Weights = SkinWeights.Get(Vertex);
-        if (Weights.Num() != 1 || Weights[0].GetWeight() != 1.0f)
+        if (Weights.Num() <= 0)
         {
-            return TEXT("Source mesh contains non-rigid skin weights.");
+            continue;
         }
         int32 Bone = Weights[0].GetBoneIndex();
+        float BestWeight = Weights[0].GetWeight();
+        for (int32 WIdx = 1; WIdx < Weights.Num(); ++WIdx)
+        {
+            if (Weights[WIdx].GetWeight() > BestWeight)
+            {
+                BestWeight = Weights[WIdx].GetWeight();
+                Bone = Weights[WIdx].GetBoneIndex();
+            }
+        }
         uint8 Group = 0;
         while (Bone != INDEX_NONE)
         {
@@ -293,10 +302,18 @@ IMPLEMENT_MODULE(FMassBattleSingleTurretEditorModule, MassBattleSingleTurretEdit
 bool UMBSTSingleTurretEditorLibrary::RefreshRigidGeometry(UMBSTSingleTurretAsset* Layout,
     USkeletalMesh* Skeleton, FString& OutMessage)
 {
-    static const FName Turret(TEXT("Turret_Yaw")), Barrel(TEXT("Gun_Pitch")), Muzzle(TEXT("FX_Muzzle"));
+    if (!IsValid(Layout) || !IsValid(Skeleton))
+    {
+        OutMessage = TEXT("Valid Layout and Skeleton are required.");
+        return false;
+    }
+    const FReferenceSkeleton& RefSkel = Skeleton->GetRefSkeleton();
+    const FName Turret = RefSkel.FindBoneIndex(TEXT("Turret_Yaw")) != INDEX_NONE ? FName(TEXT("Turret_Yaw")) : FName(TEXT("Traverse"));
+    const FName Barrel = RefSkel.FindBoneIndex(TEXT("Gun_Pitch")) != INDEX_NONE ? FName(TEXT("Gun_Pitch")) : FName(TEXT("Elevation"));
+    const FName Muzzle(TEXT("FX_Muzzle"));
     for (const FName Bone : {Turret, Barrel, Muzzle})
     {
-        if (Skeleton->GetRefSkeleton().FindBoneIndex(Bone) == INDEX_NONE)
+        if (RefSkel.FindBoneIndex(Bone) == INDEX_NONE)
         {
             OutMessage = TEXT("Rigid layout is missing reference bone ") + Bone.ToString();
             return false;
